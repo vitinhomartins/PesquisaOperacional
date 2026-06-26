@@ -8,7 +8,10 @@ import numpy as np
 def parse_equation(equation, variaveis):
     coef_dict = {var: 0 for var in variaveis}
 
-    termos = re.findall(r'([+-]?\s*\d*)([a-zA-Z])', equation)
+    termos = re.findall(
+        r'([+-]?\s*(?:\d+(?:\.\d*)?|\.\d+)?)\s*([a-zA-Z])',
+        equation
+    )
 
     for coef, var in termos:
         coef = coef.replace(" ", "")
@@ -102,7 +105,7 @@ def adicionar_folgas(A, sinais):
     return A_novo, total_extra
 
 
-def sortear_base_valida(A, b, max_tentativas=500): # Adicione 'b' aqui
+def sortear_base_valida(A, b, max_tentativas=500):
     num_linhas = len(A)
     num_colunas = len(A[0])
     A_np = np.array(A)
@@ -119,6 +122,68 @@ def sortear_base_valida(A, b, max_tentativas=500): # Adicione 'b' aqui
                 return {"base": base, "nao_base": nao_base, "det": np.linalg.det(B_mat)}
     
     raise ValueError("Não foi possível encontrar uma base VIÁVEL e válida.")
+
+# -----------------------------
+# Verificar FASE 1 !!!
+# -----------------------------
+
+def verificar_necessidade_fase1(A, b, sinais):
+    A_novo = []
+    b_novo = []
+    sinais_novos = []
+
+    for i in range(len(A)):
+        linha = A[i].copy()
+        bi = b[i]
+        sinal = sinais[i]
+
+        if bi < 0:
+            linha = [-coef for coef in linha]
+            bi = -bi
+
+            # Inverte o sinal
+            if sinal == "<=":
+                sinal = ">="
+            elif sinal == ">=":
+                sinal = "<="
+            # "=" continua "="
+
+        A_novo.append(linha)
+        b_novo.append(bi)
+        sinais_novos.append(sinal)
+
+    precisa_fase1 = any(s in [">=", "="] for s in sinais_novos)
+
+    return A_novo, b_novo, sinais_novos, precisa_fase1
+
+# -----------------------------
+# FASE 1 !!!
+# -----------------------------
+
+def montar_fase1(A_padrao, b):
+    m = len(A_padrao)        # número de restrições
+    n = len(A_padrao[0])     # variáveis atuais: originais + folgas/excessos
+
+    A_fase1 = []
+
+    for i in range(m):
+        linha = A_padrao[i].copy()
+
+        artificiais = [0] * m
+        artificiais[i] = 1
+
+        linha.extend(artificiais)
+        A_fase1.append(linha)
+        
+    C_fase1 = [0] * n + [1] * m
+
+    # base inicial = artificiais
+    base = list(range(n, n + m))
+
+    # não-base = variáveis antigas
+    nao_base = list(range(n))
+
+    return A_fase1, C_fase1, base, nao_base
 
 # -----------------------------
 # FASE 2 !!!
@@ -231,53 +296,124 @@ def fase2(A, b, c, base, nao_base):
 # EXECUÇÃO
 # -----------------------------
 if __name__ == "__main__":
-    # carregar os dados do problema
-    tipo, vars_nomes, C_orig, A_orig, b_vetor, sinais = ler_problema("problema.txt")
+    tipo, vars_nomes, C_orig, A_orig, b_vetor, sinais = ler_problema("problema24.txt")
 
-    # adicionar as variáveis de folga
-    A_final, n_extras = adicionar_folgas(A_orig, sinais)
+    A_orig, b_vetor, sinais, precisa_fase1 = verificar_necessidade_fase1(
+        A_orig,
+        b_vetor,
+        sinais
+    )
 
-    # ajustar o vetor C para conter os custos adicionais
+    A_padrao, n_extras = adicionar_folgas(A_orig, sinais)
+
     C_completo = C_orig + [0] * n_extras
 
     print(f"Variáveis do sistema: {vars_nomes} + {n_extras} folgas/excessos")
 
-    # buscando base válida
     try:
-        res_base = sortear_base_valida(A_final, b_vetor)
-        base_inicial = res_base["base"]
-        nao_base_inicial = res_base["nao_base"]
+        if precisa_fase1:
+            print("\nExecutando Fase I...")
 
-        # Inicia a fase 2
+            A_fase1, C_fase1, base_inicial, nao_base_inicial = montar_fase1(
+                A_padrao,
+                b_vetor
+            )
+
+            solucao_fase1, base_fase1 = fase2(
+                A_fase1,
+                b_vetor,
+                C_fase1,
+                base_inicial,
+                nao_base_inicial
+            )
+
+            if solucao_fase1 is None:
+                print("Problema original infactível.")
+                exit()
+
+            total_vars_fase1 = len(C_fase1)
+            x_fase1 = np.zeros(total_vars_fase1)
+
+            for i, idx in enumerate(base_fase1):
+                x_fase1[idx] = solucao_fase1[i]
+
+            valor_fase1 = np.dot(C_fase1, x_fase1)
+
+            print("\nValor ótimo da Fase I:", valor_fase1)
+
+            if valor_fase1 > 1e-9:
+                print("Problema original infactível.")
+                exit()
+
+            n_vars_sem_artificiais = len(C_completo)
+
+            # Remove as variáveis artificiais das não-básicas
+            base_inicial = [idx for idx in base_fase1 if idx < n_vars_sem_artificiais]
+
+            # Se a base ficou menor que o número de restrições, tenta completar com variáveis reais
+            for i in range(n_vars_sem_artificiais):
+                if i not in base_inicial and len(base_inicial) < len(b_vetor):
+                    tentativa_base = base_inicial + [i]
+
+                    if len(tentativa_base) == len(b_vetor):
+                        B_teste = np.array(A_padrao)[:, tentativa_base]
+
+                        if abs(np.linalg.det(B_teste)) > 1e-9:
+                            base_inicial = tentativa_base
+                            break
+
+            if len(base_inicial) < len(b_vetor):
+                print("Não foi possível montar uma base sem artificiais.")
+                print("Problema original pode ser infactível ou ter restrição redundante.")
+                exit()
+
+            nao_base_inicial = [
+                i for i in range(n_vars_sem_artificiais)
+                if i not in base_inicial
+]
+
+            nao_base_inicial = [
+                i for i in range(n_vars_sem_artificiais)
+                if i not in base_inicial
+            ]
+
+            print("\nFase I concluída. Indo para Fase II...")
+
+        else:
+            print("\nNão precisa de Fase I. Indo direto para Fase II...")
+
+            res_base = sortear_base_valida(A_padrao, b_vetor)
+            base_inicial = res_base["base"]
+            nao_base_inicial = res_base["nao_base"]
+
         solucao_final, indices_base = fase2(
-            A_final, 
-            b_vetor, 
-            C_completo, 
-            base_inicial, 
+            A_padrao,
+            b_vetor,
+            C_completo,
+            base_inicial,
             nao_base_inicial
         )
 
-        # resultado final
         if solucao_final is not None:
             print("\n" + "="*30)
             print("RESULTADO FINAL")
             print("="*30)
-            
-            # Criar um vetor com todas as variáveis (iniciando em zero)
+
             total_vars = len(C_completo)
             x_full = np.zeros(total_vars)
-            
+
             for i, idx in enumerate(indices_base):
                 x_full[idx] = solucao_final[i]
-            
-            # Mostra o valor das variáveis originais
+
             for i, nome in enumerate(vars_nomes):
                 print(f"{nome} = {x_full[i]:.4f}")
-            
+
             z_final = np.dot(C_completo, x_full)
+
             if tipo == "max":
                 z_final = -z_final
+
             print(f"Valor de Z ({tipo.upper()}): {z_final:.4f}")
-            
+
     except ValueError as e:
-        print(f"Erro ao buscar base: {e}")
+        print(f"Erro: {e}")
